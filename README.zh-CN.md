@@ -64,9 +64,23 @@ sandpipe baseline         # 在沙箱里对 main 跑一次完整门槛
 SANDCASTLE_ONLY=12 sandpipe    # 只做 #12；不设就处理全部带标签的票
 ```
 
-新项目默认只开 PR、不自动合并（`autoMerge: false`），一次只做一张票。按 [docs/onboarding-checklist.zh-CN.md](docs/onboarding-checklist.zh-CN.md) 走完金丝雀票、真实小票，确认没问题后再放开。
+新项目默认只开 PR、不自动合并（`autoMerge: false`），一次只做一张票，沙箱以限制模式运行（见下一节）。按 [docs/onboarding-checklist.zh-CN.md](docs/onboarding-checklist.zh-CN.md) 走完金丝雀票、真实小票，确认没问题后再放开。
 
 自动合并要门槛和 PR 上的检查都通过。CI 覆盖了门槛没覆盖的东西时，可以考虑把它们加进 `gate.script`；CI 不可靠时设 `mergeRequires: { checks: "none" }`（见 [docs/config.zh-CN.md](docs/config.zh-CN.md)）。
+
+## 沙箱运行策略
+
+`sandcastle.config.ts` 里的 `runPolicy` 管沙箱能做什么，各项都可选，字段说明见 [docs/config.zh-CN.md](docs/config.zh-CN.md)：
+
+- **资源**：`cpus` / `memoryMb` / `pids` 限额，超限只杀这条命令，同机其他票不受影响。
+- **时长**：`commandS` / `stageS` / `ticketS` 分别限单条命令、单个阶段、单张票，按墙钟算，超时可靠取消、残留进程连容器一起停掉。
+- **挂载**：`mounts.mode: "minimal"` 让宿主 `.git` 只读（只放开提交要写的部分），prep 看不到 `.env`。
+- **网络**：`network.mode: "internal"` 让容器只经出口代理访问白名单域名（模型 API、forge、常见包仓库）。
+- **凭据**：`credentials.allow` 按阶段给键，凭据经 stdin 注入、不上命令行；日志、通知、forge 评论统一脱敏。
+
+`mode: "compat"`（不配时的默认）从不拦截；`mode: "enforce"` 下配了当前沙箱 provider 不支持或未验证的项就拒绝启动。新 onboard 的项目默认 `enforce`，且门槛拿不到 forge token 和 `.env` 里的其他键（`credentials.allow.gate: []`），测试要用的键自己加进清单。`sandpipe doctor` 逐项列出生效值和状态。
+
+流水线中途退出（崩溃、Ctrl-C、重启机器）后再跑会接着做：以 issue 上的交付标记为准，已开的 PR 复用不重开，评审过、提交没变的直接进门槛，提交变了就重新评审。
 
 ## 生成的文件
 
@@ -77,6 +91,8 @@ SANDCASTLE_ONLY=12 sandpipe    # 只做 #12；不设就处理全部带标签的�
 | `.sandcastle/models.json` | 各阶段（prep / implement / review …）用哪个模型 |
 | `.sandcastle/.env` | token，不提交 |
 | `.sandcastle/Containerfile` | 沙箱镜像 |
+| `.sandcastle/logs/` | 运行时生成、不提交：会话和门槛日志（`.log` 14 天未动就删）、`usage.jsonl` 用量、`events.jsonl` 失败事件（阶段、类别、脱敏证据），以及 `sandpipe report` 写的 `reports/` HTML 报告 |
+| `.sandcastle/artifacts/` | 运行时生成、不提交：浏览器验收截图和带 sha256 的清单，14 天后清理 |
 | `.claude/` | 上下文预算 hook、截图查看子代理、`/prep-ticket` 和 `/fill-project-docs` skill |
 
 ## 命令
@@ -87,6 +103,14 @@ SANDCASTLE_ONLY=12 sandpipe    # 只做 #12；不设就处理全部带标签的�
 | `sandpipe onboard [--no-agent] [--model <名>] [--lang zh\|en] [--verbose]` | 接入新项目，`.sandcastle/` 下已有的文件不覆盖；`.claude/` 下本工具的文件和模板不同时显示差异，问保留、覆盖还是另存为 `.new`（非交互时另存 `.new`）；输出按探测 / 文件 / agent / 校验收成阶段摘要、另有语言一行，agent 的笔记存进 `.sandcastle/logs/onboard.md`，`--verbose` 打印完整明细和 agent 的 stderr 与笔记全文 |
 | `sandpipe onboard --questions-only [--model <名>] [--lang zh\|en] [--verbose]` | 只生成缺口清单 `.sandcastle/OPEN-QUESTIONS.md`，给早于清单接入的项目；不动其他文件；agent 的 stderr 与笔记全文只在 `--verbose` 打 |
 | `sandpipe doctor [--fix]` | 跑之前的检查；有 ✗ 时退出码为 1 |
+| `sandpipe status` | 只读本地汇总（不连平台、不写文件）：控制进程租约（有没有有效的控制进程、pid、host、最后心跳）和每张票当前的交付 / 尝试 / 阶段 / 结果 |
+| `sandpipe runs` | 只读按时间列出交付和各次尝试（含已结束的），每行带最后一条失败事件的类别 |
+| `sandpipe inspect <交付 ID>` | 只读看一个交付：各次尝试、失败事件和产物清单校验；ID 没有本地记录时退出码为 1 |
+| `sandpipe report [<票号>]` | 只读：把本地产物索引渲染成一份静态 HTML 报告写到 `.sandcastle/logs/reports/`（`<票号>.html`，不传票号写 `all.html`）——各次交付与尝试的阶段、结果和清单校验结论，失败事件（类别、原因、证据、退出码），相对路径引用的截图、`RESULT.md` 等报告文件和会话 / 门槛日志链接；结束时打印报告路径（票号非数字退出码 1，没有数据只提示、退出码 0） |
+| `sandpipe cancel <交付 ID>` | 停一个在跑交付的当前尝试，证据全保留（分支、产物、日志、交付状态；worktree 有未提交改动才留）；幂等——已取消 / 已结束的交付、重复 cancel 只提示（退出码 0），没有控制进程在跑时也只说明（退出码 0）；交付不存在退出码 1 |
+| `sandpipe retry <交付 ID>` | 同一交付再开一次新尝试，旧尝试的记录保留（历史文件不覆盖，`runs` 两次都能看到）：写一个 retry 请求文件，由控制进程（正在跑的，或下一次 run）消费后从头重跑——不写平台、不改标签；正在跑的先 cancel（退出码 1），已结束 / 不是当前交付的退出码 1，重复请求只提示（退出码 0） |
+| `sandpipe resume <交付 ID>` | 恢复这个交付，按现有恢复路径继续、尝试号不变：先验证本地状态——是这张票的当前交付、没结束、在允许恢复的检查点（implement / review / gate / pr）、没在跑——通过才写 resume 请求文件；验证不过退出码 1 并说明原因，重复请求只提示（退出码 0） |
+| `sandpipe gc [--dry-run]` | 清理本工具拥有的过期本地资源（不连平台）：本仓库的 sandcastle 容器（无有效运行租约全收、有有效租约只收已退出的），加上超过 14 天的产物、第一层日志、交付历史和请求文件——当前交付的文件、别的仓库的容器和名字不匹配的一律不动；`--dry-run` 只列候选（类别 / 目标 / 原因），不删任何东西 |
 | `sandpipe baseline` | 对 `origin/main` 跑一次完整门槛，只报告 |
 | `sandpipe update` | 把 `.claude/` 下本工具的文件刷成当前版本，和模板不同的按 onboard 的规则询问；装过全局 skill 的话一起刷新 |
 | `sandpipe skill` | 把 `/prep-ticket` 装到 `~/.claude/skills/`，没接入 sandcastle 的仓库也能用（同名时它盖过项目里的那份，`update` 会顺带刷新） |
