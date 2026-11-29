@@ -1,5 +1,28 @@
 # 更新记录
 
+## 0.3.7
+
+升级注意：
+- 自己实现 `Forge` 接口的用户要补上 `viewerLogin()`（宿主机身份的登录名），评论标记只认它写的。`tokenLogin`、`labelActor` 是可选方法。
+- agent 身份（`agentLogin` / `agentApp.botLogin`）开的票和写的 `/sandcastle` 不再算可信。prep 拆出的子票由宿主机自动背书，其他 agent 开的票要人打 `sandcastle:trusted` 才会被调度。
+- 建议给 agent 配一个独立身份：GitHub 配 `agentApp`（见 docs/config.md），GitLab 用 project access token，再配上 `agentLogin`。`sandpipe doctor` 的「agent 身份」一项会给出要填的值。
+
+- agent 身份分离（七）：`sandpipe doctor` 在没配 `agentLogin` 时警告并给出要填的登录名。token 查到的 agent 登录名和宿主机不同、但配置没认下这个身份（`agentLogin` 没配，或配得和查到的对不上）时，「agent 身份」一项从通过改为警告：detail 写明两边的登录名，修复步骤直接给出要配的值（`agentLogin: "<查到的登录名>"`）——不配的话 agent 打的 `sandcastle:trusted` 标签、开的票、写的 `/sandcastle` 仍按有写权限算可信。配了 `agentApp` 的项目行为不变（`agentLogin` 恒取 `botLogin`，同一账号仍报不通过）（closes #202）
+
+- agent 身份分离（六 · 下）：prep 拆出的子票由宿主机背书。子票是 agent 在沙箱里用 `gh issue create` 开的，配了 `agentLogin` 后作者是 agent 身份，会被可信判定挡住打 `needs-triage`；prep 会话结束后（放在 finally 里，撞用量限额、认证失效中断也照跑），宿主机重新读 open 票，按父票的 `## Split into` 给每张 open、作者是 agent 身份（`isAgentLogin`，认 `X` / `X[bot]` / `app/X` 三种写法）、`## Parent` 指回父票、还没带 `sandcastle:trusted` 的子票用宿主机自己的身份打这个标签（判定在 `src/guide.ts` 的 `childrenToEndorse` / `parentOf`，`src/main.ts` 的 `endorseSplitChildren` 编排）——父票在这次 prep 前已通过可信判定，`labelActorOk` 认宿主机打的标签，子票照常调度。父票已关闭、`## Parent` 指向别的票、作者不是 agent、不在 `## Split into` 里的都不打；每步失败只警告，漏背书的子票下一轮照旧被打 `needs-triage` 等人确认。没配 `agentLogin` 时行为不变（closes #196）
+
+- agent 身份分离（五）：GitLab 平台补齐 trusted 标签与 agent 身份检查。`Forge` 的 `labelActor`（`src/forges/gitlab.ts`）查 issue 的 resource_label_events，取最近一次 `add` 这个标签的人（删标签的 `remove` 不算，标签已删、user 删号的事件跳过或归一成 ghost），agent 身份给不可信作者的票打 `sandcastle:trusted` 从此不生效（照 GitHub：只认宿主机 `glab` 或有写权限的人打的）；`tokenLogin` 同样实现（`glab api user`，用给的 token 覆盖宿主机的 `GITLAB_TOKEN`），`sandpipe doctor` 在 GitLab 上也核对 `.env` 的 `GITLAB_TOKEN` 和宿主机 `glab` 不是同一个账号——相同就报不通过，修复步骤写建一个 project access token（或换另一个用户的 token）填进 `.env`。docs/config 提醒 GitLab 的 token 不能和宿主机同一账号、要把 `agentLogin` 配成该 token 的用户名（closes #192）
+
+- agent 身份分离（六 · 上）：作者可信的票不再看 `sandcastle:trusted` 是谁打的——`src/trust.ts` 的 `needsHold` 改成先判作者（有缓存），可信直接放行（哪怕标签是 agent 打的），作者不可信时才看标签是谁打的、不带标签照旧挡住，可信作者的票也省一次 timeline 调用；`src/main.ts` 的 `holdUntrusted` 里查作者权限、查 `sandcastle:trusted` 是谁打的这两步查询失败时，日志按失败的步骤分开写明是哪一步（照旧 fail-closed 挡住、不打标签）。ADR 0010 和 docs/config、docs/internal 的判定顺序说明同步（refs #196）
+
+- agent 身份分离（四）：`sandpipe doctor` 检查 agent 身份与宿主机身份不同。没配 `agentApp` 时用 `.env` 的 `GH_TOKEN` 查登录名（`Forge` 接口新可选方法 `tokenLogin`，GitHub 用 `gh api user` 实现、不带缓存），与宿主机 `gh` 的登录名（`viewerLogin`）相同（转小写、去 `[bot]` 后缀再比）就报不通过，修复步骤写明建一个 GitHub App 配 `agentApp` 或换成另一个机器人账号的 token；配了 `agentApp` 时 `.env` 段不再要求 `GH_TOKEN`，平台段用 App 私钥现签一个安装 token 跑 `checkAgentToken`（私钥读不到、签 token 失败都报不通过，修复步骤带私钥路径和 App 安装 / 权限检查），并核对 `agentLogin` 不是宿主机账号（安装 token 调 `/user` 会 403，所以只用配置里的值比）。查登录名出错只警告；GitLab 查不了 token 的登录名，这一项按「无法核对」报通过（closes #191）
+
+- agent 身份分离（三）：`sandcastle:trusted` 标签查 issue timeline（`Forge` 接口新可选方法 `labelActor`，GitHub 用 `gh api …/issues/<n>/timeline` 实现，取最近一次打这个标签的人），只认宿主机身份（`viewerLogin`）或有 admin / write 权限的人打的才生效——agent 身份打的不算，timeline 里查不到打标签事件的按无效处理（fail-closed）；没实现 `labelActor` 的平台（GitLab）照旧放行。同时 agent 身份（`agentLogin`，`src/trust.ts` 的 `isAgentLogin` 剥 `app/` 前缀和 `[bot]` 后缀再比）不再是可信作者：它开的票、写的评论（包括 PR 上的 `/sandcastle` 和 Request changes）都不算，其他 bot 照旧可信。agent 开的票从此会被挡住打 `needs-triage`，要人打 `sandcastle:trusted` 才放行（这是故意的：被注入的 agent 不能自己造票再自己调度）。新增 ADR 0010（closes #190）
+
+- agent 身份分离（二）：编排器读评论标记只认宿主机身份（`gh api user` / `glab api user` 的登录名，`Forge` 接口新方法 `viewerLogin`，只缓存成功结果）写的评论——评审已过（`sandcastle:reviewed@SHA`）、reprep、限额等待这三个标记其他可信作者写的不再采纳（agent 的 token 能发评论，认它的会让它自己标记「评审已过」绕过评审）；代拍板（`<!-- sandcastle:decided -->`）是 agent 写的，另认配置的 `project.agentLogin`（连同 GitHub App 评论作者的 `name[bot]` 写法）。过滤收成 `src/forge.ts` 的纯函数 `bodiesBy`（登录名两边转小写再比），main.ts 的四个读标记调用点换成 `hostBodies` / `decidedBodies`。没配 `agentApp` / `agentLogin`、agent 又用另一个账号的 GH_TOKEN 时，agent 写的代拍板评论不再被采纳（closes #189）
+- agent 身份分离（一）：新可选配置 `agentApp`（GitHub App 的 appId / installationId / privateKeyPath / botLogin，四字段都要；`privateKeyPath` 是宿主机路径、开头 `~` 展开成 home）。配了之后宿主机用 App 私钥签出只限本仓库的安装 token，每个 agent 会话（Claude 档案和第三方档案都算）在 prompt 前面从 stdin 拿新签的一个，替代 `.sandcastle/.env` 的 `GH_TOKEN`；容器 env 里 `GH_TOKEN` 清空，`.env` 里残留的旧值进不了会话，私钥和 token 都不进容器、不进任何命令行（`src/agent-token.ts` 的 `createAgentTokenSource`：RS256 JWT 按 `expires_at` 缓存、离过期不到 10 分钟重签、并发共用一次签名；`src/models.ts` 的 `agentFor` 加 `ghToken`；`src/main.ts` 每个会话前取 token）。另有顶层可选 `agentLogin`（agent 在平台上的登录名，不写时取 `agentApp.botLogin`，统一转小写；GitLab 没有 App，单独配它）。不配 `agentApp` 时行为不变（closes #188）
+- GitLab 上合并被分支保护挡住（受保护分支没人能合的 401、Draft / pipeline 必须成功 / 需要审批的 405）现在能认出来：`src/merge-checks.ts` 的 `BRANCH_PROTECTION_RE` 加一个只认 glab 输出格式的分支 `glab: (401 Unauthorized|405 Method Not Allowed) \(HTTP 40[15]\)`，不再白白跑一轮 rebase 重试、留给人的原因也从「合并失败」变成「分支保护挡住」；glab 的 `406 Not Acceptable` 是冲突，不算，照旧走 rebase 补救；不泛匹配 `HTTP 405` 这类裸状态码（gh 的输出里也可能出现，含义不同）。GitHub 的报错匹配不变（closes #180）
+
 ## 0.3.6
 
 - GitLab 支持之五（文档）：README、docs/config、docs/onboarding-checklist 中英两版补上 GitLab 的说明，内部文档补 GitLab 的合并方式和已知缺口：「需要」一节写明 GitHub 用已登录的 `gh`、GitLab 用已登录的 `glab`（`glab auth login`，自建实例加 `--hostname`，`GITLAB_TOKEN` 环境变量会盖过钥匙串凭据）；「命令」之后的「现在只支持 GitHub」改成两个平台都支持，并写明 GitLab 上没有 Request changes、打回只认 `/sandcastle` 评论，可信作者是项目成员 Developer（30）及以上；config「可选」表加 `forge` 行（默认 `githubForge()`，GitLab 远端 onboard 生成 `gitlabForge()`，`.env` 的 token 是 `GITLAB_TOKEN`、要 `api` scope、项目至少 Developer）；onboarding-checklist 的 `.env` 一条补 `GITLAB_TOKEN`；docs/internal/sandcastle.md 写明 GitLab 的 `mergePr` 走 `glab api --method PUT projects/:id/merge_requests/<iid>/merge`（只传 `squash`，合并方式由 GitLab 项目设置决定）、分支保护报错的识别只按 gh 报错文本写、GitLab 还没覆盖（已知缺口）。只改文档，不改代码（closes #175）
