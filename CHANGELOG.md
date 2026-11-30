@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+## 0.3.12
+
+升级注意：
+- 升级前先停掉正在跑的控制进程：review / re-review 提示词新增 `{{TICKET_CONTEXT}}` 占位符，旧进程读到新提示词会报错。
+- review / re-review 改由编排器注入票、评论和 PR 意见，代拍板评论由编排器代发；会话里不再需要 forge token，可以用新增的 `runPolicy.credentials.deny` 拿掉（新 onboard 的配置默认就拿掉）。
+- 新增 `isolation.services`（postgres / redis 共享容器 + 每票租户）；不声明时行为不变。
+
+- 每票租户、env 注入、沙箱内可达检查与交付结束删除（S07c、#210 之三、ADR 0011）：声明了 `isolation.services` 时，build、rebaseAndMerge、main 兜底检查在建沙箱前给每个声明的服务建一个新租户（`src/sandbox/services.ts` 的 `createTenants`：postgres 建同名库和 LOGIN 角色、redis 建 ACL 用户和键前缀，SQL / ACL 文本经 stdin 进容器、argv 里没有密码；租户名 `sp_<仓库哈希>_<票号>_<UTC 时间戳>_<4 位 hex>`，密码随机、只存内存、`registerSecret` 登记脱敏），连接串并进沙箱 env（项目 `isolation.env(runId)` 的值后并、优先，项目可覆盖），租户名记进本地交付状态的 `services` 字段（main 兜底检查不写；rebase 是追加）；沙箱建好后、装依赖前从沙箱内部对每个服务的 host:port 做 TCP 可达检查（`src/services.ts` 的 `reachScript`，5 秒超时，连不上抛 `GateEnvError`、带 ECONNREFUSED，按「服务连不上」定时重跑、打 stuck，不进 fix 会话）；交付结束时先删租户再回收（`dropTenants`，单个失败只警告，残留随共享容器在进程退出时消失）。没声明服务时行为逐字不变。docs/config 中英同步。（closes #316）
+
+- docs/config 中英两份 `runPolicy` 一行补「边界」：runPolicy 降低的是单机误操作和凭据泄露风险，不是强多租户隔离，doctor 带 ⚠ 和标不支持 / 未验证的项就是还没落实的部分（M1 出口第 5 条，refs #222）。
+
+- onboard 生成的配置给 review / re-review 配 `credentials.deny` 去掉 forge token（S05d5e，#268 之五）：`src/onboard.ts` 的 `configSource` 在 `allow: { gate: [] }` 之外再写 `deny: { review: ["GH_TOKEN"], "re-review": ["GH_TOKEN"] }`（GitLab 上是 `GITLAB_TOKEN`，键名提成 `tokenKey` 与 gate 注释共用），并附中英注释说明原因——票正文、评论和 PR 意见由编排器在宿主机读好注入、代拍板评论由编排器代发、push 由宿主机做，这两个会话用不到 forge token；回滚方法是删掉 deny。已接入项目的配置不动、不受影响。docs/config、docs/onboarding-checklist 中英同步。（closes #312）
+
+- 共享服务容器（S07b、#210 之二、ADR 0011）：声明了 `isolation.services` 时 `sandpipe run` 启动会起一套共享容器并接项目网络——internal 模式接出口网络，default 模式建 `sandpipe-svc-<仓库路径哈希>` 普通网络、沙箱也改接它（`src/sandbox/services.ts` 的 `ensureServices`，main.ts 在 gate.services 预检后接线，容器打 `sandpipe.repo` / `sandpipe.owner` / `sandpipe.service` label、`--network-alias postgres` / `redis`，控制进程退出时 `podman rm -f`）。起好每秒轮询就绪（postgres `pg_isready -h 127.0.0.1`、redis 等 `PONG`，最多 60 秒，超时报错带容器日志尾部），就绪后经 stdin 做管理员初始化（`pgInitSql` / `redisInitAcl`；管理员密码内存里生成、登记脱敏，除 postgres 的 `-e POSTGRES_PASSWORD` 外不进命令行）。没声明服务时行为逐字不变；每票租户在下一分片。docs/config 中英同步。（closes #315）
+
+- review 的代拍板评论改由编排器代发、review 会话不再写平台（#268 决定 1-a、2-a）：reviewer 遇到可以代拍板的设计决定时不再自己发 issue 评论，而是在输出里给 `<decided>…</decided>` 块（一个决定一块），每轮 review 结束后由编排器代发成 `<!-- sandcastle:decided -->` 开头的评论——配了 `agentApp` 用 `forge.commentIssueAs` + agent token 发（GitHub），否则用宿主机身份发、正文里开头标记之后所有 `<!--` 转义成 `&lt;!--`（`src/review-decided.ts` 的 `decidedBlocks` / `decidedComment`，main.ts 的 `postDecided`，ADR 0010 的例外）；review 不能再做「收窄范围」类代拍板，需要收窄的写进 `<revise>` 交回 implementer。`prompts/review.md` 的「平台命令」一节（`{{FORGE}}`）整个删掉，review 不发评论、不改票、不开票。落地时照旧打 `sandcastle:decided` 并把评论贴到 PR。（closes #311）
+
+- review / re-review 会话不再自己调平台命令读票（#268 之三）：编排器在每轮会话前以宿主机身份读好票正文、评论、这个分支的 PR 意见和验收标准里引用的票，`src/review-context.ts` 的 `reviewContext` 拼成 Markdown 经新占位符 `{{TICKET_CONTEXT}}` 注入 `prompts/review.md` / `prompts/re-review.md`（main.ts 的 `ticketContext` 包每次读取，评论按 `isTrustedAuthor` 过滤、外加 agent / 宿主机身份写的代拍板评论，ADR 0006 / #189；还没有 PR、读取失败的小节写「无」/「读取失败」，不抛错——评论读失败也写「读取失败」，不当成没有评论；作者权限查询出错的评论略去但在该小节末尾写明条数）。两份提示词里读票、读评论、读 PR 意见、跨票核对的步骤改成读注入内容；re-review 的「平台命令」一节整个删掉（复审只评不写），review 的保留——发代拍板评论、开新票还要用，#311 再收。**升级注意**：运行中的旧进程读到新提示词会因多出的 `{{TICKET_CONTEXT}}` 占位符报错，升级后重启 `sandpipe run` 即可。（closes #310）
+
+- 测试服务声明配置与租户纯函数（S07a、#210 之一）：新增可选配置 `isolation.services`（`postgres` / `redis`，默认镜像 `postgres:17-alpine` / `redis:7-alpine`、`mode: "shared"`、`envKey` `DATABASE_URL` / `REDIS_URL`、`prefixKey` `REDIS_PREFIX`）。`src/services.ts` 的 `resolveServices` 经 `resolveProject` 填默认值，并对未知字段、非法 `mode`、空 `image` / `envKey` / `prefixKey`、配了自定义 `sandbox` 又声明服务报带字段路径的配置错误（ADR 0011：服务要用仓库内的 provider）；没声明时行为完全不变。`tenantName` 按 `sp_<仓库哈希>_<票号>_<UTC 时间戳>_<随机>` 生成租户名（超 63 字节截断后接原文哈希）、`parseTenantName` 反解，`pgTenantSql` / `pgInitSql` / `pgDropSql` 和 `redisTenantAcl` / `redisInitAcl` / `redisDropAcl` 渲染租户的 SQL 与 ACL（账号只能碰本票的数据，密码只在文本里、经 stdin 进容器），`tenantEnv` 生成进沙箱的连接环境变量、`newPassword` 生成随机密码，为 S07b 起容器备好纯逻辑。声明了服务暂不起容器；docs/config 中英同步。（closes #314）
+
+- Forge 接口补上 #268 后续要用的三个操作（编排器这版还不调用，只有接口与两平台的实现）：`issue(id)` 读一张票的标题与正文（GitHub `gh issue view --json title,body`、GitLab `projects/:id/issues/:iid` 的 description）；`prReviewComments(id)` 读 PR / MR 的行内审查意见（作者、路径、行号、正文，按时间先后；GitHub `gh api repos/{owner}/{repo}/pulls/N/comments --paginate`、行号 `line ?? original_line`，GitLab 从 MR notes 里取带 `position` 的、行号取 `new_line`），出错往外抛由调用方捕获；可选 `commentIssueAs?(id, body, token)` 用 agent App 的 token 代发 issue 评论——只有 GitHub 实现（token 经 `GH_TOKEN` 环境变量、删掉 `GITHUB_TOKEN`，正文写临时文件走 `--body-file`，都不进命令行，发完即删；ADR 0010），GitLab 为 undefined、调用方退回 `commentIssue`。`redactingForge` 相应把代发评论的正文也过脱敏（七个写文字的方法变八个）。**自定义 forge 要补 `issue` / `prReviewComments` 两个方法才能编译过**（`commentIssueAs` 可选）。类型 `ForgeIssueBody` / `ForgeReviewComment` 从包入口导出。（closes #309）
+
+- `runPolicy.credentials` 新增可选 `deny` 字段（S05d5a，#268 决定 3-a）：形如 `deny: { review: ["GH_TOKEN"] }`，写了的阶段从本该拿到的键（`allow` 算出的集合，没写 allow 就是全集）里再去掉列出的键，可与 `allow` 同时写、deny 优先。校验与 `allow` 一致（未知阶段、非字符串数组报 `runPolicy.credentials.deny.<阶段>`），capabilities 三态与 `allow` 同条（默认 Podman 已实施、自定义 sandbox 未验证，enforce 不因 deny 拒绝启动）。收窄落在 `src/sandbox/credentials.ts` 的 `phaseCredentials`，会话注入、容器级清空、门槛凭据和 doctor 的逐阶段列表自动跟上；不配 `credentials` 行为不变。docs/config 中英同步。（closes #308）
+
 ## 0.3.11
 
 升级注意：
