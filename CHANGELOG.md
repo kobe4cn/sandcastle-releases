@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.3.25
+
+- 修复 Daytona 上 Claude 凭据进了模型输入：远端沙箱的 stdin 是普通文件，sandpipe 读完凭据行后，claude 重新打开 `/dev/stdin` 又从头读，`CLAUDE_CODE_OAUTH_TOKEN`（配了 agentApp 时还有 GH_TOKEN）跟着提示词发给了模型（会话记录里有，本地日志里没有完整值）。现在读完凭据行后经管道把剩下的提示词交给 claude；门槛读完凭据后 stdin 换成 /dev/null。Podman 上 stdin 本来就是管道，不受影响。**用过 Daytona 的项目请轮换 `CLAUDE_CODE_OAUTH_TOKEN`**（整体验收 G2 回归发现）。
+
+- `sandpipe inspect` 和 `sandpipe report` 里产物清单校验失败的原因跟随界面语言显示（如「sha256 不符（文件被改过）：a.png」「文件缺失：RESULT.md」），不再只有英文；事件里记的原因仍是稳定的英文，归类不变（整体验收 D7）。
+
 ## 0.3.24
 
 - 沙箱容器或测试服务容器在运行中被外部停掉（`podman kill` / `stop`、虚拟机重启）后自动重跑，不再直接停在 stuck：沙箱不在了就新建沙箱整步重跑；测试服务容器停了先 `podman start` 拉起来再重跑（容器里的数据和管理员密码都还在）。和其他临时错误一样最多重跑 3 次（等 1、5、15 分钟），每次记一条 `transient` 事件；重跑用完或服务容器拉不起来才 stuck，评论写明已重跑过。人工取消的票一律不重跑（#357，整体验收 D2、D4、D5）。
