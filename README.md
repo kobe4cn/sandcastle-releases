@@ -17,7 +17,9 @@ The pipeline runs these steps in order:
 - Node ≥ 22.18
 - GitHub: a logged-in `gh` (`gh auth login`); GitLab: a logged-in `glab` (`glab auth login`, add `--hostname` on a self-hosted instance). The `GITLAB_TOKEN` environment variable overrides glab's keychain credentials
 - podman (on macOS also `podman machine start`). Docker is not supported: image builds, resource limits, the network policy and cleanup all call podman directly. Podman can be installed alongside Docker, and the two don't interfere
-- Claude Code credentials: subscribers can generate one with `claude setup-token`
+- Claude Code installed on this machine (`claude`): `sandpipe onboard` runs it locally to write PROJECT.md, and `claude setup-token` comes from it
+- Claude Code credentials for the sandbox: subscribers can generate one with `claude setup-token`
+- A separate forge identity for the agent: a second GitHub account (bot) whose token goes into `GH_TOKEN`, or a GitHub App (`agentApp`); on GitLab, another GitLab account's token goes into `GITLAB_TOKEN` with `agentLogin` set to its login (see [docs/config.md](docs/config.md)). Your own token works but `sandpipe doctor` fails the identity check, because comment markers and the `sandcastle:trusted` label can then no longer tell you and the agent apart
 
 ## Before you start
 
@@ -45,26 +47,29 @@ You can also install the package from the GitHub Release: `npm i -g https://gith
 
 To upgrade later: `sandpipe upgrade`, then run `sandpipe update` in each project.
 
+What you can rely on across upgrades is written down: the [compatibility and upgrade policy](docs/config.md#compatibility-and-upgrade-policy) for config and `.sandcastle/` state files, and the [known limitations](docs/config.md#known-limitations) of the current version.
+
 ## Onboard a project
 
 In the project root:
 
 ```bash
 sandpipe onboard          # detect the project, generate .sandcastle/, let claude read the code and write PROJECT.md
-cp .sandcastle/.env.example .sandcastle/.env    # fill in tokens
+cp .sandcastle/.env.example .sandcastle/.env    # fill in tokens (GH_TOKEN: the agent's account, see Requirements)
+git add .sandcastle .claude .gitignore && git commit -m "Onboard sandpipe" && git push   # sandboxes branch from origin/main
 sandpipe doctor --fix     # check everything, creating labels and the image along the way (the first image build takes a few minutes)
 sandpipe baseline         # run the full gate once against main in a sandbox
 ```
 
 Two unrelated credentials are involved: `sandpipe onboard` completes `.sandcastle/PROJECT.md` by running `claude -p` locally under your own Claude Code login, while the pipeline's sandboxed agents use only `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) or `ANTHROPIC_API_KEY` in `.sandcastle/.env`. A local login-expiry warning doesn't affect the pipeline.
 
-Then label issues with `Sandcastle` and run:
+Then label issues with `Sandcastle` and run (with `SANDCASTLE_ONLY` the run exits once every named ticket is in a human's hands — awaiting merge, each named with its PR, stuck, or closed; tickets that can still progress on their own, e.g. waiting for CI or a blocker, keep the run waiting):
 
 ```bash
 SANDCASTLE_ONLY=12 sandpipe    # only #12; without it, all labelled tickets are processed
 ```
 
-New projects only open PRs by default and don't auto-merge (`autoMerge: false`), one ticket at a time, with the sandbox in enforce mode (see the next section). Follow [docs/onboarding-checklist.md](docs/onboarding-checklist.md) through a canary ticket and real small tickets, and loosen the limits once you're confident.
+New projects only open PRs by default and don't auto-merge (`autoMerge: false`), one ticket at a time, with the sandbox in enforce mode and the mounts and network tightened by default (see the next section). Follow [docs/onboarding-checklist.md](docs/onboarding-checklist.md) through a canary ticket and real small tickets, and loosen the limits once you're confident.
 
 Auto-merge requires both the gate and the checks on the PR to pass. If your CI covers things the gate doesn't, consider adding them to `gate.script`; if your CI is unreliable, set `mergeRequires: { checks: "none" }` (see [docs/config.md](docs/config.md)).
 
@@ -78,9 +83,13 @@ Auto-merge requires both the gate and the checks on the PR to pass. If your CI c
 - **Network**: `network.mode: "internal"` lets containers reach only allowlisted hosts (model APIs, forges, common package registries) through an egress proxy.
 - **Credentials**: `credentials.allow` hands out keys per stage, injected over stdin and never on a command line; logs, notifications and forge comments are redacted.
 
-`mode: "compat"` (the default when unset) never blocks; under `mode: "enforce"` a configured item the current sandbox provider doesn't support or hasn't verified refuses to start. Newly onboarded projects default to `enforce`, and the gate gets neither the forge token nor the other `.env` keys (`credentials.allow.gate: []`); add the keys your tests need to the list. `sandpipe doctor` lists each item's effective value and status.
+`mode: "compat"` (the default when unset) never blocks; under `mode: "enforce"` a configured item the current sandbox provider doesn't support or hasn't verified refuses to start. Newly onboarded projects default to `enforce` with `minimal` mounts and an `internal` network (a project that reads service addresses from the host's `.env` keeps `default` for the network, with a note in the config explaining how to change it), and the gate gets neither the forge token nor the other `.env` keys (`credentials.allow.gate: []`); add the keys your tests need to the list. `sandpipe doctor` lists each item's effective value and status.
 
 If the pipeline stops midway (a crash, Ctrl-C, a reboot), the next run picks up where it left off: the delivery marker on the issue is the source of truth, an open PR is reused rather than reopened, a reviewed commit that hasn't changed goes straight to the gate, and a changed one is reviewed again.
+
+## Security
+
+The sandbox policy above is one layer of the security model. It spells out what's protected (credentials, write access to the host repository, other tickets' code and databases), which attackers are assumed (malicious ticket text, injected dependencies, a steered agent), which boundary is enforced by which mechanism and config option, and how each is verified today — and, just as important, what is **not** promised: all tickets share one Podman host kernel and runtime user, so strong multi-tenancy, container escape, kernel vulnerabilities and side channels are out of scope. See [docs/security.md](docs/security.md).
 
 ## Generated files
 
@@ -103,11 +112,12 @@ If the pipeline stops midway (a crash, Ctrl-C, a reboot), the next run picks up 
 | `sandpipe onboard [--no-agent] [--model <name>] [--lang zh\|en] [--verbose]` | Onboard a new project; existing files under `.sandcastle/` are not overwritten, and for this tool's files under `.claude/` that differ from the template it shows the diff and asks to keep, overwrite or save as `.new` (non-interactive: saves `.new`); the output is a short summary per stage (detect / files / agent / checks) plus a language line, the agent's notes are saved to `.sandcastle/logs/onboard.md`, `--verbose` prints the full details plus the agent's stderr and notes |
 | `sandpipe onboard --questions-only [--model <name>] [--lang zh\|en] [--verbose]` | Only write the open questions list `.sandcastle/OPEN-QUESTIONS.md`, for projects onboarded before it existed; touches no other file; the agent's stderr and notes print only under `--verbose` |
 | `sandpipe doctor [--fix]` | Pre-run checks; exit code 1 when anything shows ✗ |
-| `sandpipe status` | Read-only local summary (no forge, writes nothing): the control-process lease (whether one holds, pid, host, last heartbeat) plus each ticket's current delivery / attempt / phase / result |
+| `sandpipe status [--json]` | Read-only local summary (no forge, writes nothing): the control-process lease (whether one holds, pid, host — this or another machine — last heartbeat), each ticket's current delivery / attempt / phase / result, and a global view (running tickets, the queue as of the control process's metrics snapshot — "unknown" when no snapshot exists — the last 24 hours' merges / stuck / per-class failures / average delivery duration, today's tokens); `--json` prints one JSON object instead (the metrics fields plus `lease` / `otherHost` / `snapshotAt`; missing values are null, the keys always present) |
 | `sandpipe runs` | Read-only list of deliveries and their attempts over time (finished ones included), one line each with the last failure event's class |
 | `sandpipe inspect <delivery id>` | Read-only view of one delivery: its attempts (with the environment fingerprint), its failure events, the artifact-manifest checks, the log location and which of cancel / retry / resume can run next (with `artifacts.s3` configured, artifacts missing locally are backfilled from the S3 mirror first — an unreadable project config skips the backfill); exit code 1 when the id has no local record |
 | `sandpipe preview <issue> [--ttl <minutes>] [--close]` | Open the app in the ticket's live sandbox: reachable only on a random port of this machine's 127.0.0.1, behind a one-time token in the link (shown once), expiring on its own and closed together with the sandbox; `--close` revokes it early. Needs `preview`; the access log is in `podman logs` |
 | `sandpipe report [<issue>]` | Read-only: render the local delivery index into a static HTML report under `.sandcastle/logs/reports/` (`<issue>.html`, or `all.html` without an issue) — every delivery and attempt with its phase, result and manifest verdict (with `artifacts.s3` configured, deliveries missing locally are backfilled from the S3 mirror first — an unreadable project config skips the backfill), the failure events (class, reason, evidence, exit code), screenshots referenced by relative path, report files like `RESULT.md`, and the session / gate log links; prints the report path (exit code 1 on a non-numeric issue, a note and exit code 0 when there is no data) |
+| `sandpipe usage [<issue>]` | Read-only token usage listing (no forge, writes nothing, data from `.sandcastle/logs/usage.jsonl` only, counted as the spend caps count): one total row per ticket with a row per phase that has records (prep / implement / review / revise / fix / rebase / re-review) below, then one total row per local day; with `spendLimit.ticketTokens` / `dayTokens` set each total row carries its share of the cap, `—` otherwise; with an issue only that ticket's phases and days are listed (exit code 1 on a non-numeric issue, a note and exit code 0 when there is no data) |
 | `sandpipe cancel <delivery id>` | Stop a running delivery's current attempt, keeping all evidence (branch, artifacts, logs, delivery state; the worktree stays only with uncommitted changes); idempotent — an already cancelled / ended delivery or a repeated cancel just notes it (exit 0), and with no control process running it says so (exit 0); an unknown id exits 1 |
 | `sandpipe retry <delivery id>` | Open a new attempt of the same delivery, the old attempt's records kept (its history file is never overwritten, so `runs` shows both); writes one retry-request file consumed by the control process (the running one, or the next run) and reruns from the start — no forge writes, no label changes; a running delivery asks to cancel first (exit 1), an ended or superseded delivery exits 1, a repeat request only notes (exit 0) |
 | `sandpipe resume <delivery id>` | Resume this delivery on the existing resume path with the attempt number unchanged; validates the local state first — this ticket's current delivery, not ended, at an allowed checkpoint (implement / review / gate / pr), not running — and only then writes the resume-request file; a failed check exits 1 with the reason, a repeat request only notes (exit 0) |

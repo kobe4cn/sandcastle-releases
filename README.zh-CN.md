@@ -17,7 +17,9 @@
 - Node ≥ 22.18
 - GitHub 用已登录的 `gh`（`gh auth login`）；GitLab 用已登录的 `glab`（`glab auth login`，自建实例加 `--hostname`）。`GITLAB_TOKEN` 环境变量会盖过钥匙串里的 glab 凭据
 - podman（macOS 上还要 `podman machine start`）。不支持 Docker：建镜像、资源限额、网络策略、清理都直接调 podman。podman 可以和 Docker 装在同一台机器上，互不影响
-- Claude Code 的凭据：订阅用户可用 `claude setup-token` 生成
+- 本机装好 Claude Code（`claude` 命令）：`sandpipe onboard` 在本机用它写 PROJECT.md，`claude setup-token` 也来自它
+- 沙箱用的 Claude Code 凭据：订阅用户可用 `claude setup-token` 生成
+- 给 agent 一个单独的平台身份：另一个 GitHub 账号（机器人），把它的 token 填进 `GH_TOKEN`；或者建一个 GitHub App（`agentApp`）；GitLab 上用另一个 GitLab 账号的 token 填 `GITLAB_TOKEN`，并把 `agentLogin` 设成它的登录名（见 [docs/config.zh-CN.md](docs/config.zh-CN.md)）。用你自己的 token 也能跑，但 `sandpipe doctor` 的身份检查会失败：评论标记和 `sandcastle:trusted` 标签就分不清是你还是 agent
 
 ## 前提
 
@@ -45,26 +47,29 @@ pnpm add -g sandpipe   # 第一次用 pnpm 装全局包：先跑 `pnpm setup` �
 
 以后升级：`sandpipe upgrade`，然后在各项目里跑 `sandpipe update`。
 
+升级之间能依赖什么已经写下来了：配置和 `.sandcastle/` 状态文件的[兼容和升级策略](docs/config.zh-CN.md#兼容和升级策略)，以及当前版本的[已知限制](docs/config.zh-CN.md#已知限制)。
+
 ## 接入一个项目
 
 在项目根目录：
 
 ```bash
 sandpipe onboard          # 探测项目，生成 .sandcastle/，让 claude 读代码写好 PROJECT.md
-cp .sandcastle/.env.example .sandcastle/.env    # 填 token
+cp .sandcastle/.env.example .sandcastle/.env    # 填 token（GH_TOKEN 填 agent 账号的，见「需要」）
+git add .sandcastle .claude .gitignore && git commit -m "接入 sandpipe" && git push   # 沙箱从 origin/main 开分支
 sandpipe doctor --fix     # 逐项检查，顺带建好标签和镜像（第一次建镜像要几分钟）
 sandpipe baseline         # 在沙箱里对 main 跑一次完整门槛
 ```
 
 这里涉及两套凭据，互不相干：`sandpipe onboard` 补全 `.sandcastle/PROJECT.md` 时在本机跑 `claude -p`，用的是你本机 Claude Code 的登录；流水线在沙箱里只用 `.sandcastle/.env` 里的 `CLAUDE_CODE_OAUTH_TOKEN`（`claude setup-token` 生成）或 `ANTHROPIC_API_KEY`。所以本机登录过期的提醒不影响流水线。
 
-然后给 issue 打上 `Sandcastle` 标签，运行：
+然后给 issue 打上 `Sandcastle` 标签，运行（设了 `SANDCASTLE_ONLY` 时，指定的票全部到了人手里才退出——等人合并（逐张写明 PR 号）、stuck 或已关闭；还能自己往下走的票，比如等 CI、等 blocker，会让运行继续等）：
 
 ```bash
 SANDCASTLE_ONLY=12 sandpipe    # 只做 #12；不设就处理全部带标签的票
 ```
 
-新项目默认只开 PR、不自动合并（`autoMerge: false`），一次只做一张票，沙箱以限制模式运行（见下一节）。按 [docs/onboarding-checklist.zh-CN.md](docs/onboarding-checklist.zh-CN.md) 走完金丝雀票、真实小票，确认没问题后再放开。
+新项目默认只开 PR、不自动合并（`autoMerge: false`），一次只做一张票，沙箱以限制模式运行、挂载和网络默认收紧（见下一节）。按 [docs/onboarding-checklist.zh-CN.md](docs/onboarding-checklist.zh-CN.md) 走完金丝雀票、真实小票，确认没问题后再放开。
 
 自动合并要门槛和 PR 上的检查都通过。CI 覆盖了门槛没覆盖的东西时，可以考虑把它们加进 `gate.script`；CI 不可靠时设 `mergeRequires: { checks: "none" }`（见 [docs/config.zh-CN.md](docs/config.zh-CN.md)）。
 
@@ -78,9 +83,13 @@ SANDCASTLE_ONLY=12 sandpipe    # 只做 #12；不设就处理全部带标签的�
 - **网络**：`network.mode: "internal"` 让容器只经出口代理访问白名单域名（模型 API、forge、常见包仓库）。
 - **凭据**：`credentials.allow` 按阶段给键，凭据经 stdin 注入、不上命令行；日志、通知、forge 评论统一脱敏。
 
-`mode: "compat"`（不配时的默认）从不拦截；`mode: "enforce"` 下配了当前沙箱 provider 不支持或未验证的项就拒绝启动。新 onboard 的项目默认 `enforce`，且门槛拿不到 forge token 和 `.env` 里的其他键（`credentials.allow.gate: []`），测试要用的键自己加进清单。`sandpipe doctor` 逐项列出生效值和状态。
+`mode: "compat"`（不配时的默认）从不拦截；`mode: "enforce"` 下配了当前沙箱 provider 不支持或未验证的项就拒绝启动。新 onboard 的项目默认 `enforce`，挂载 `minimal`、网络 `internal`（要从宿主机 `.env` 读服务地址的项目网络留 `default`，配置里带注释说明怎么改），且门槛拿不到 forge token 和 `.env` 里的其他键（`credentials.allow.gate: []`），测试要用的键自己加进清单。`sandpipe doctor` 逐项列出生效值和状态。
 
 流水线中途退出（崩溃、Ctrl-C、重启机器）后再跑会接着做：以 issue 上的交付标记为准，已开的 PR 复用不重开，评审过、提交没变的直接进门槛，提交变了就重新评审。
+
+## 安全
+
+上面的沙箱运行策略只是安全模型的一层。模型里写清了保护什么（凭据、宿主机仓库的写权限、其他票的代码和数据库）、假设哪些攻击者（恶意票内容、被注入的依赖、被诱导的 agent）、每条边界靠什么机制和配置项保证、现在怎么验证——同样重要的是明确**不**承诺什么：所有票共用同一个 Podman 宿主内核和运行用户，强多租户、容器逃逸、内核漏洞、侧信道都不在范围内。见 [docs/security.zh-CN.md](docs/security.zh-CN.md)。
 
 ## 生成的文件
 
@@ -103,11 +112,12 @@ SANDCASTLE_ONLY=12 sandpipe    # 只做 #12；不设就处理全部带标签的�
 | `sandpipe onboard [--no-agent] [--model <名>] [--lang zh\|en] [--verbose]` | 接入新项目，`.sandcastle/` 下已有的文件不覆盖；`.claude/` 下本工具的文件和模板不同时显示差异，问保留、覆盖还是另存为 `.new`（非交互时另存 `.new`）；输出按探测 / 文件 / agent / 校验收成阶段摘要、另有语言一行，agent 的笔记存进 `.sandcastle/logs/onboard.md`，`--verbose` 打印完整明细和 agent 的 stderr 与笔记全文 |
 | `sandpipe onboard --questions-only [--model <名>] [--lang zh\|en] [--verbose]` | 只生成缺口清单 `.sandcastle/OPEN-QUESTIONS.md`，给早于清单接入的项目；不动其他文件；agent 的 stderr 与笔记全文只在 `--verbose` 打 |
 | `sandpipe doctor [--fix]` | 跑之前的检查；有 ✗ 时退出码为 1 |
-| `sandpipe status` | 只读本地汇总（不连平台、不写文件）：控制进程租约（有没有有效的控制进程、pid、host、最后心跳）和每张票当前的交付 / 尝试 / 阶段 / 结果 |
+| `sandpipe status [--json]` | 只读本地汇总（不连平台、不写文件）：控制进程租约（有没有有效的控制进程、pid、host——本机还是其他机器——最后心跳）、每张票当前的交付 / 尝试 / 阶段 / 结果，另有一段全局视图（在跑的票、排队——注明「截至 <指标快照时刻>」，没有快照写「不知道」——最近 24 小时的合并数 / stuck 数 / 按类别失败分布 / 平均交付耗时、当天 token）；`--json` 改为输出一个 JSON 对象（`collectMetrics` 的字段加 `lease` / `otherHost` / `snapshotAt`，缺的值写 null、键一直在） |
 | `sandpipe runs` | 只读按时间列出交付和各次尝试（含已结束的），每行带最后一条失败事件的类别 |
 | `sandpipe inspect <交付 ID>` | 只读看一个交付：各次尝试（含当时的环境指纹）、失败事件、产物清单校验、日志位置和下一步可执行的 cancel / retry / resume（配了 `artifacts.s3` 时本地缺失的产物先从 S3 镜像补下载，读不到项目配置就跳过）；ID 没有本地记录时退出码为 1 |
 | `sandpipe preview <票号> [--ttl <分钟>] [--close]` | 打开这张票正在跑的沙箱里的应用：只在本机 127.0.0.1 的随机端口可访问，链接带一次性 token（只显示一次），到期自动失效，沙箱关闭时一起关；`--close` 提前撤销。要配 `preview`，访问记录用 `podman logs` 看 |
 | `sandpipe report [<票号>]` | 只读：把本地产物索引渲染成一份静态 HTML 报告写到 `.sandcastle/logs/reports/`（`<票号>.html`，不传票号写 `all.html`）——各次交付与尝试的阶段、结果和清单校验结论（配了 `artifacts.s3` 时本地缺失的交付先从 S3 镜像补下载，读不到项目配置就跳过），失败事件（类别、原因、证据、退出码），相对路径引用的截图、`RESULT.md` 等报告文件和会话 / 门槛日志链接；结束时打印报告路径（票号非数字退出码 1，没有数据只提示、退出码 0） |
+| `sandpipe usage [<票号>]` | 只读列出 token 用量（不连平台、不写文件，数据只从 `.sandcastle/logs/usage.jsonl` 读，口径与花费上限一致）：每张票一行合计、下面每个有记录的阶段（prep / implement / review / revise / fix / rebase / re-review）一行，再按本地日期每天一行合计；配了 `spendLimit.ticketTokens` / `dayTokens` 时合计行写占对应上限的比例，没配写 `—`；带票号只列这张票的各阶段和各天（票号非数字退出码 1，没有记录只提示、退出码 0） |
 | `sandpipe cancel <交付 ID>` | 停一个在跑交付的当前尝试，证据全保留（分支、产物、日志、交付状态；worktree 有未提交改动才留）；幂等——已取消 / 已结束的交付、重复 cancel 只提示（退出码 0），没有控制进程在跑时也只说明（退出码 0）；交付不存在退出码 1 |
 | `sandpipe retry <交付 ID>` | 同一交付再开一次新尝试，旧尝试的记录保留（历史文件不覆盖，`runs` 两次都能看到）：写一个 retry 请求文件，由控制进程（正在跑的，或下一次 run）消费后从头重跑——不写平台、不改标签；正在跑的先 cancel（退出码 1），已结束 / 不是当前交付的退出码 1，重复请求只提示（退出码 0） |
 | `sandpipe resume <交付 ID>` | 恢复这个交付，按现有恢复路径继续、尝试号不变：先验证本地状态——是这张票的当前交付、没结束、在允许恢复的检查点（implement / review / gate / pr）、没在跑——通过才写 resume 请求文件；验证不过退出码 1 并说明原因，重复请求只提示（退出码 0） |
