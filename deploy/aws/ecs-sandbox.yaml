@@ -1,0 +1,473 @@
+# ECS 沙箱的 CloudFormation 模板（ADR 0015）：部署一次就得到 ECS 沙箱需要的全部 AWS 资源——
+# 集群、ECR 镜像库（只留最近 10 个镜像）、日志组、安全组、任务执行角色、控制进程最小权限托管策略，以及
+# internal 模式（可选）用的私有子网安全组、VPC 端点和 ECR Public 的 pull-through cache 规则（辅助容器镜像经它自动取，#557）。
+# CloudFormation template for the ECS sandbox (ADR 0015): one deployment creates every AWS resource the sandbox
+# needs - cluster, ECR repository (keeping the latest 10 images), log group, security groups, task execution
+# role, a least-privilege managed policy for the control process, plus the private-subnet security group, VPC
+# endpoints and the ECR Public pull-through cache rule for the (optional) internal mode (sidecar images ride it
+# automatically, #557).
+#
+# 用法（模板在仓库里、不随 npm 包发布，从仓库的检出版署）/ Usage (the template lives in the repository, not in
+# the npm package; deploy from a checkout):
+#   aws cloudformation deploy --template-file deploy/aws/ecs-sandbox.yaml --stack-name <名字> \
+#     --parameter-overrides VpcId=vpc-… SubnetIds=subnet-…,subnet-… --capabilities CAPABILITY_IAM
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  sandpipe ECS sandbox (ADR 0015): ECS cluster, ECR repository (latest 10 images), log group, security groups,
+  task execution role and the control process policy. 控制进程的 EC2 要和任务在同一个 VPC。
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: 任务所在的 VPC；控制进程的 EC2 必须也在这个 VPC / The VPC for the tasks; the control process EC2 must be in it too
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: 任务放的子网，第一版用公有子网（任务带公网 IP、出站不限）/ Subnets for the tasks; public subnets in this first version (public IP, unrestricted egress)
+  LogRetentionDays:
+    Type: Number
+    Default: 7
+    Description: 任务日志的保留天数 / Retention in days for task logs
+  PreviewPortFrom:
+    Type: Number
+    Default: 3000
+    MinValue: 1024
+    MaxValue: 65535
+    Description: 预览端口范围起点（sandpipe preview 用；范围不得包含 5432 / 6379 / 7000）/ The preview port range's start (used by sandpipe preview; the range must not cover 5432 / 6379 / 7000)
+  PreviewPortTo:
+    Type: Number
+    Default: 3999
+    MinValue: 1024
+    MaxValue: 65535
+    Description: 预览端口范围终点（同上，不得与 5432 / 6379 / 7000 重叠，否则服务端口暴露给控制进程）/ The preview port range's end (same rule — no overlap with 5432 / 6379 / 7000, or the service ports open up to the control process)
+  # 下面五个参数给 internal 网络模式（ADR 0015「网络位置」后半，#555）：任务放私有子网、出站只到控制进程上的
+  # 白名单代理和 VPC 端点。默认全部留空 / 关闭，公网模式（上面的 SubnetIds）不受影响。
+  # The five parameters below are for the internal network mode (the second half of ADR 0015 "network placement",
+  # #555): tasks sit in private subnets and egress only to the whitelist proxy on the control process and to VPC
+  # endpoints. They all default to empty / off, leaving the public mode (SubnetIds above) untouched.
+  PrivateSubnetIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: internal 模式任务放的私有子网（不配公网 IP）；开 VPC 端点时接口端点也挂这些子网 / Private subnets for internal-mode tasks (no public IP); interface endpoints attach to these subnets too when enabled
+  EnableVpcEndpoints:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "false"
+    Description: 是否建 VPC 端点（ecr.api、ecr.dkr、logs 接口端点 + S3 网关端点）；默认关闭，关闭时没有固定费用 / Whether to create the VPC endpoints (ecr.api, ecr.dkr, logs interface endpoints + an S3 gateway endpoint); off by default, no fixed cost when off
+  PrivateRouteTableIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: 私有子网的路由表，S3 网关端点的路由要写进去；开端点时必填 / The private subnets' route tables the S3 gateway endpoint writes routes into; required when endpoints are enabled
+  S3PrefixListId:
+    Type: String
+    Default: ""
+    Description: S3 托管前缀列表 com.amazonaws.<region>.s3 的 pl-id（网关端点没有返回它的 GetAtt，只能手填）/ The pl-id of the S3 managed prefix list com.amazonaws.<region>.s3 (the gateway endpoint exposes no GetAtt for it, so it must be filled in by hand)
+  EndpointClientCidr:
+    Type: String
+    Default: ""
+    AllowedPattern: "(^$|^(([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\\.){3}([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])/([0-9]|[1-2][0-9]|3[0-2])$)"
+    Description: 可选，给同 VPC 里其他要用 ECR / Logs 的工作负载放行的 IPv4 CIDR（一般填 VPC 的 CIDR）；留空不加规则 / Optional IPv4 CIDR allowed to reach the ECR / Logs endpoints for other workloads in the same VPC (usually the VPC's CIDR); empty adds no rule
+
+Conditions:
+  # 开启 VPC 端点 / VPC endpoints enabled
+  VpcEndpoints: !Equals [!Ref EnableVpcEndpoints, "true"]
+  # 填了 S3 前缀列表（没填时 internal 任务安全组省掉那条出站）/ S3 prefix list filled in (without it the
+  # internal task security group omits that egress rule)
+  S3PrefixListConfigured: !Not [!Equals [!Ref S3PrefixListId, ""]]
+  # 开了端点且填了 EndpointClientCidr（否则端点安全组省掉那条 CIDR 入站）/ Endpoints on and
+  # EndpointClientCidr filled in (otherwise the endpoint security group omits that CIDR ingress rule)
+  EndpointClientCidrConfigured: !And [!Condition VpcEndpoints, !Not [!Equals [!Ref EndpointClientCidr, ""]]]
+
+Resources:
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      # 注册两个容量提供者但不设默认策略（E4，#501）：按需路径继续用 launchType: FARGATE，Spot 只在配置 spot: true 时由 RunTask 的 capacityProviderStrategy 显式选。
+      # Register both capacity providers but set no default strategy (E4, #501): the on-demand path keeps launchType: FARGATE, and Spot is picked explicitly by RunTask's capacityProviderStrategy only with spot: true.
+      CapacityProviders:
+        - FARGATE
+        - FARGATE_SPOT
+      Tags:
+        - Key: sandpipe
+          Value: ecs-sandbox
+
+  Repository:
+    Type: AWS::ECR::Repository
+    Properties:
+      # 只保留最近 10 个镜像（按 Containerfile 内容哈希打标签，内容不变不重推）/ Keep only the latest 10
+      # images (tagged by Containerfile content hash; unchanged content is not pushed again)
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {"rules": [{"rulePriority": 1, "description": "keep the latest 10 images", "selection": {"tagStatus": "any", "countType": "imageCountMoreThan", "countNumber": 10}, "action": {"type": "expire"}}]}
+      Tags:
+        - Key: sandpipe
+          Value: ecs-sandbox
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: !Ref LogRetentionDays
+      Tags:
+        - Key: sandpipe
+          Value: ecs-sandbox
+
+  # 控制进程安全组：无入站规则，只作为任务安全组入站的来源 / Control process security group: no ingress
+  # rules; it exists as the ingress source for the task security group
+  ControllerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: sandpipe ECS sandbox control process (no ingress)
+      VpcId: !Ref VpcId
+      Tags:
+        - Key: sandpipe
+          Value: ecs-sandbox
+
+  # 任务安全组：入站只放行控制进程安全组的 TCP 7000（执行服务端口，ADR 0015）和预览端口范围（PreviewPortFrom–To，
+  # sandpipe preview 从控制机直连，#546；范围别与 5432 / 6379 / 7000 重叠，否则服务端口暴露给控制进程），出站全开 / Task
+  # security group: ingress only TCP 7000 (the exec service port, ADR 0015) and the preview port range
+  # (PreviewPortFrom-To, reached straight from the control machine by sandpipe preview, #546; keep the range off
+  # 5432 / 6379 / 7000 or the service ports open up to the control process) from the control process security group; egress open
+  TaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: sandpipe ECS sandbox tasks (TCP 7000 and the preview port range from the control process)
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 7000
+          ToPort: 7000
+          SourceSecurityGroupId: !Ref ControllerSecurityGroup
+        - IpProtocol: tcp
+          FromPort: !Ref PreviewPortFrom
+          ToPort: !Ref PreviewPortTo
+          SourceSecurityGroupId: !Ref ControllerSecurityGroup
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: sandpipe
+          Value: ecs-sandbox
+
+  # ── internal 网络模式（ADR 0015「网络位置」后半，#555）────────────────────────────────────────────
+  # internal 任务安全组的出站只到两处：控制进程上的白名单代理（TCP 3128，src/sandbox/network.ts 的 PROXY_PORT）
+  # 和 VPC 端点（TCP 443）。写出站规则会覆盖 AWS 默认的「全开」出站，这里刻意不写全开。上面的 TaskSecurityGroup
+  # 与 SubnetIds 是公网模式专用，一字不动。VPC 端点开启后约 20–30 美元/月的接口端点费用，由部署者自担
+  # （默认关闭）。
+  # ── Internal network mode (the second half of ADR 0015 "network placement", #555) ────────────────────
+  # The internal task security group egresses to exactly two places: the whitelist proxy on the control process
+  # (TCP 3128, PROXY_PORT in src/sandbox/network.ts) and the VPC endpoints (TCP 443). Writing egress rules
+  # overrides AWS's default allow-all egress; no allow-all is written here on purpose. TaskSecurityGroup and
+  # SubnetIds above belong to the public mode and stay untouched. With endpoints enabled, the interface
+  # endpoints cost roughly $20–30/month — borne by the deployer (off by default).
+
+  # internal 任务安全组：入站与 TaskSecurityGroup 相同（执行端口和预览端口，来源只有控制进程安全组）；出站只有
+  # 白名单代理 3128 和 S3 前缀列表 443（到端点安全组的 443 见下面的独立资源 InternalEndpointsEgress——内联在两个
+  # 安全组里会形成 InternalTask ⇄ Endpoint 的循环依赖，CloudFormation 拒绝）。S3 前缀列表那条裹 !If：没填
+  # S3PrefixListId 时整条省掉。
+  # Internal task security group: ingress mirrors TaskSecurityGroup (exec and preview ports, sourced only from
+  # the control process security group); egress allows only the whitelist proxy on 3128 and the S3 prefix list
+  # on 443 (the 443 to the endpoint security group is the standalone InternalEndpointsEgress below — inlining it
+  # on both groups would form an InternalTask ⇄ Endpoint circular dependency, which CloudFormation rejects). The
+  # S3 prefix-list rule is wrapped in an !If: with S3PrefixListId unset the whole rule is omitted.
+  InternalTaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: sandpipe ECS sandbox internal tasks (egress only to the whitelist proxy and VPC endpoints)
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 7000
+          ToPort: 7000
+          SourceSecurityGroupId: !Ref ControllerSecurityGroup
+        - IpProtocol: tcp
+          FromPort: !Ref PreviewPortFrom
+          ToPort: !Ref PreviewPortTo
+          SourceSecurityGroupId: !Ref ControllerSecurityGroup
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 3128
+          ToPort: 3128
+          DestinationSecurityGroupId: !Ref ControllerSecurityGroup
+        - !If
+          - S3PrefixListConfigured
+          - IpProtocol: tcp
+            FromPort: 443
+            ToPort: 443
+            DestinationPrefixListId: !Ref S3PrefixListId
+          - !Ref AWS::NoValue
+      Tags:
+        - Key: sandpipe
+          Value: ecs-sandbox
+
+  # internal 任务到端点安全组的 443：独立出站资源，拆出来的原因见上（循环依赖）。
+  # 443 from the internal tasks to the endpoint security group: a standalone egress resource, split out for the
+  # circular-dependency reason above.
+  InternalEndpointsEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref InternalTaskSecurityGroup
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      DestinationSecurityGroupId: !Ref EndpointSecurityGroup
+
+  # 白名单代理的入站：控制进程安全组放行 internal 任务的 TCP 3128。不能内联进 ControllerSecurityGroup——它的
+  # 内联规则引用 InternalTaskSecurityGroup、而 internal 任务安全组的出站又引用它，循环依赖，只能拆成独立资源。
+  # Ingress for the whitelist proxy: the control process security group accepts TCP 3128 from internal tasks. It
+  # cannot be inlined into ControllerSecurityGroup — an inline rule would reference InternalTaskSecurityGroup
+  # while the internal task group's egress references the controller: a circular dependency, hence the standalone
+  # resource.
+  ControllerProxyIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref ControllerSecurityGroup
+      IpProtocol: tcp
+      FromPort: 3128
+      ToPort: 3128
+      SourceSecurityGroupId: !Ref InternalTaskSecurityGroup
+
+  # 端点安全组：始终建（免费），给接口端点用。入站放行 TCP 443：internal 任务（无条件）、控制进程和 default 任务
+  # （开启端点时——PrivateDnsEnabled 的私有 DNS 对整个 VPC 生效，这两者的 ECR / Logs 流量也会落到端点上，#567），
+  # 以及可选的 EndpointClientCidr（同 VPC 里其他工作负载用，非空才加）。后三条都裹 !If：条件不满足时整条省略，
+  # EnableVpcEndpoints=false 时入站和之前完全一样。这里内联加规则而成不了环：ControllerSecurityGroup 和
+  # TaskSecurityGroup 都不引用端点安全组（到端点安全组的出站只有独立的 InternalEndpointsEgress）。
+  # Endpoint security group: always created (free), attached to the interface endpoints. Ingress allows TCP 443
+  # from internal tasks (unconditional), the control process and default tasks (with endpoints on — the
+  # PrivateDnsEnabled private DNS applies VPC-wide, so their ECR / Logs traffic lands on the endpoints too,
+  # #567), plus the optional EndpointClientCidr (for other workloads in the same VPC, added only when non-empty).
+  # The last three wrap in !If: with the condition false the whole rule is omitted, and with
+  # EnableVpcEndpoints=false the ingress is exactly as before. Inlining these creates no cycle:
+  # ControllerSecurityGroup and TaskSecurityGroup never reference the endpoint security group (the only egress
+  # toward it is the standalone InternalEndpointsEgress).
+  EndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: sandpipe ECS sandbox VPC endpoints (TCP 443 from internal tasks, the control process and default tasks; optional client CIDR)
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !Ref InternalTaskSecurityGroup
+        - !If
+          - VpcEndpoints
+          - IpProtocol: tcp
+            FromPort: 443
+            ToPort: 443
+            SourceSecurityGroupId: !Ref ControllerSecurityGroup
+          - !Ref AWS::NoValue
+        - !If
+          - VpcEndpoints
+          - IpProtocol: tcp
+            FromPort: 443
+            ToPort: 443
+            SourceSecurityGroupId: !Ref TaskSecurityGroup
+          - !Ref AWS::NoValue
+        - !If
+          - EndpointClientCidrConfigured
+          - IpProtocol: tcp
+            FromPort: 443
+            ToPort: 443
+            CidrIp: !Ref EndpointClientCidr
+          - !Ref AWS::NoValue
+      Tags:
+        - Key: sandpipe
+          Value: ecs-sandbox
+
+  # 可选的 VPC 端点（EnableVpcEndpoints=true 才建）：ecr.api / ecr.dkr / logs 三个接口端点 + 一个 S3 网关端点，
+  # 让私有子网里的任务不经过公网拉镜像、写日志、读 S3。PrivateDnsEnabled 要求 VPC 同时打开 DNS 解析和 DNS
+  # 主机名，否则任务里解析不到端点的私有域名。
+  # Optional VPC endpoints (created only with EnableVpcEndpoints=true): three interface endpoints (ecr.api /
+  # ecr.dkr / logs) plus an S3 gateway endpoint, so tasks in private subnets pull images, ship logs and read S3
+  # without transiting the internet. PrivateDnsEnabled requires both DNS resolution and DNS hostnames enabled on
+  # the VPC, or the endpoints' private names won't resolve inside tasks.
+  EcrApiEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: VpcEndpoints
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ecr.api
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: !Ref PrivateSubnetIds
+      SecurityGroupIds:
+        - !Ref EndpointSecurityGroup
+  EcrDkrEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: VpcEndpoints
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ecr.dkr
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: !Ref PrivateSubnetIds
+      SecurityGroupIds:
+        - !Ref EndpointSecurityGroup
+  LogsEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: VpcEndpoints
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.logs
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: !Ref PrivateSubnetIds
+      SecurityGroupIds:
+        - !Ref EndpointSecurityGroup
+  S3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: VpcEndpoints
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      VpcEndpointType: Gateway
+      RouteTableIds: !Ref PrivateRouteTableIds
+
+  # ECR Public 的 pull-through cache 规则（#557，EnableVpcEndpoints=true 才建，和端点同生同灭）：internal 任务的辅助容器镜像
+  # （postgres、redis 这些 Docker Hub 官方镜像）改写到本账号 ECR 的 ecr-public/docker/library/… 前缀，首次拉取时 ECR 自动建
+  # 缓存仓库并从 public.ecr.aws 取镜像（上游无需凭据、不进 Secrets Manager，费用只有缓存仓库的存储）。执行角色要用它的两条
+  # 动作在下面的 ExecutionPullThroughPolicy 里。这个资源不支持 Tags。
+  # The pull-through cache rule for ECR Public (#557, created only with EnableVpcEndpoints=true, living and dying with the
+  # endpoints): internal tasks' sidecar images (postgres, redis — Docker Hub official images) rewrite into this account's
+  # ecr-public/docker/library/… prefix, and at first pull ECR auto-creates the cache repository and fetches from public.ecr.aws
+  # (the upstream needs no credentials and nothing enters Secrets Manager; the only cost is the cache repositories' storage).
+  # The execution role's two actions for it live in ExecutionPullThroughPolicy below. This resource supports no Tags.
+  PullThroughCacheRule:
+    Type: AWS::ECR::PullThroughCacheRule
+    Condition: VpcEndpoints
+    Properties:
+      EcrRepositoryPrefix: ecr-public
+      UpstreamRegistryUrl: public.ecr.aws
+
+  # 任务执行角色：Fargate 替任务拉 ECR 镜像、写日志 / Task execution role: lets Fargate pull the ECR image and
+  # write logs on behalf of the task
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: [sts:AssumeRole]
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+      Tags:
+        - Key: sandpipe
+          Value: ecs-sandbox
+
+  # 执行角色的 pull-through cache 权限（#557，EnableVpcEndpoints=true 才建）：Fargate 替任务首次拉 ecr-public/… 镜像时，执行
+  # 角色要在本账号 ECR 里建缓存仓库（ecr:CreateRepository）并导入上游镜像（ecr:BatchImportUpstreamImage）——AmazonECSTaskExecution
+  # RolePolicy 只盖拉已有镜像，不含这两条。资源限定在 repository/ecr-public/*，不会波及别的仓库；独立策略而不是内联进角色，
+  # 是为了让它也带 Condition（角色内联策略没法按条件省略）。
+  # The execution role's pull-through-cache permissions (#557, created only with EnableVpcEndpoints=true): when Fargate first
+  # pulls an ecr-public/… image on the task's behalf, the execution role must create the cache repository in this account's
+  # ECR (ecr:CreateRepository) and import the upstream image (ecr:BatchImportUpstreamImage) — AmazonECSTaskExecutionRolePolicy
+  # only covers pulling existing images, not these two. The resource stays within repository/ecr-public/* and never touches
+  # other repositories; a standalone policy rather than inline in the role, so it can also carry the Condition (an inline
+  # policy can't be conditionally omitted).
+  ExecutionPullThroughPolicy:
+    Type: AWS::IAM::Policy
+    Condition: VpcEndpoints
+    Properties:
+      PolicyName: sandpipe-ecs-sandbox-execution-pull-through
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: [ecr:BatchImportUpstreamImage, ecr:CreateRepository]
+            Resource: !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/ecr-public/*"
+      Roles:
+        - !Ref ExecutionRole
+
+  # 控制进程的最小权限（挂到控制进程 EC2 的实例角色上）/ Least privilege for the control process (attach to
+  # the control process EC2 instance role)
+  ControllerPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: sandpipe ECS sandbox control process policy (ADR 0015)
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # 能限定资源的四个任务动作：本集群的任务和 sandpipe 族的任务定义（族名为 `sandpipe` 或以 `sandpipe-` 开头）/
+          # The four task actions that support resource-level permissions: this cluster's tasks and sandpipe task
+          # definitions (family named `sandpipe` or starting with `sandpipe-`)
+          - Sid: TasksInThisCluster
+            Effect: Allow
+            Action: [ecs:RunTask, ecs:StopTask, ecs:DescribeTasks, ecs:TagResource]
+            Resource:
+              - !GetAtt Cluster.Arn
+              - !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${Cluster}/*"
+              - !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/sandpipe:*"
+              - !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/sandpipe-*"
+            Condition:
+              ArnEquals:
+                ecs:cluster: !GetAtt Cluster.Arn
+          # 不支持资源级限定，只能 Resource "*"（只读或按资源前缀无法收窄）/ No resource-level permissions
+          # supported, Resource has to be "*"
+          - Sid: TaskDefinitionAndListNoResourceLevel
+            Effect: Allow
+            Action: [ecs:RegisterTaskDefinition, ecs:DescribeTaskDefinition, ecs:ListTasks]
+            Resource: "*"
+          # 只许把执行角色传给任务 / Only allowed to pass the execution role to tasks
+          - Sid: PassExecutionRoleOnly
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !GetAtt ExecutionRole.Arn
+          # 推镜像只限本镜像库 / Image pushes limited to this repository
+          - Sid: PushToThisRepository
+            Effect: Allow
+            Action:
+              - ecr:BatchCheckLayerAvailability
+              - ecr:InitiateLayerUpload
+              - ecr:UploadLayerPart
+              - ecr:CompleteLayerUpload
+              - ecr:PutImage
+              - ecr:BatchGetImage
+            Resource: !GetAtt Repository.Arn
+          # 取登录令牌不支持资源级限定 / The auth token call has no resource-level permissions
+          - Sid: EcrTokenNoResourceLevel
+            Effect: Allow
+            Action: ecr:GetAuthorizationToken
+            Resource: "*"
+          # 只许看本栈（读 Outputs）/ Only this stack (reading Outputs)
+          - Sid: DescribeThisStack
+            Effect: Allow
+            Action: cloudformation:DescribeStacks
+            Resource: !Ref AWS::StackId
+
+Outputs:
+  ClusterArn:
+    Description: ECS 集群的 ARN / The ECS cluster ARN
+    Value: !GetAtt Cluster.Arn
+  RepositoryUri:
+    Description: ECR 镜像库的推送地址 / The ECR repository push URI
+    Value: !GetAtt Repository.RepositoryUri
+  TaskSecurityGroupId:
+    Description: 任务安全组（填进沙箱配置）/ The task security group (for the sandbox config)
+    Value: !Ref TaskSecurityGroup
+  ControllerSecurityGroupId:
+    Description: 挂到控制进程 EC2 上的安全组 / The security group to attach to the control process EC2
+    Value: !Ref ControllerSecurityGroup
+  ExecutionRoleArn:
+    Description: 任务执行角色的 ARN / The task execution role ARN
+    Value: !GetAtt ExecutionRole.Arn
+  LogGroupName:
+    Description: 任务日志组 / The log group for task logs
+    Value: !Ref LogGroup
+  SubnetIds:
+    Description: 任务子网（逗号分隔）/ The task subnets (comma-separated)
+    Value: !Join
+      - ","
+      - !Ref SubnetIds
+  ControllerPolicyArn:
+    Description: 挂到控制进程实例角色的策略 / The policy to attach to the control process instance role
+    Value: !Ref ControllerPolicy
+  InternalTaskSecurityGroupId:
+    Description: internal 模式的任务安全组（出站只到白名单代理和端点）/ The task security group for internal mode (egress only to the whitelist proxy and endpoints)
+    Value: !Ref InternalTaskSecurityGroup
+  PrivateSubnetIds:
+    Description: internal 模式的任务子网（逗号分隔）/ The task subnets for internal mode (comma-separated)
+    Value: !Join
+      - ","
+      - !Ref PrivateSubnetIds
