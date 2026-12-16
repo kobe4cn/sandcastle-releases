@@ -137,7 +137,7 @@ ECS Fargate 沙箱下 `pids` 限额不支持，内存 / CPU 由任务的 Fargate
 | `sandpipe inspect <交付 ID>` | 只读看一个交付：各次尝试（含当时的环境指纹）、失败事件、产物清单校验、日志位置和下一步可执行的 cancel / retry / resume（配了 `artifacts.s3` 时本地缺失的产物先从 S3 镜像补下载，读不到项目配置就跳过）；ID 没有本地记录时退出码为 1 |
 | `sandpipe preview <票号> [--ttl <分钟>] [--close]` | 打开这张票正在跑的沙箱里的应用：只在本机 127.0.0.1 的随机端口可访问，链接带一次性 token（只显示一次），到期自动失效，沙箱关闭时一起关；`--close` 提前撤销。要配 `preview`，访问记录用 `podman logs` 看 |
 | `sandpipe report [<票号>]` | 只读：把本地产物索引渲染成一份静态 HTML 报告写到 `.sandcastle/logs/reports/`（`<票号>.html`，不传票号写 `all.html`）——各次交付与尝试的阶段、结果和清单校验结论（配了 `artifacts.s3` 时本地缺失的交付先从 S3 镜像补下载，读不到项目配置就跳过），失败事件（类别、原因、证据、退出码），相对路径引用的截图、`RESULT.md` 等报告文件和会话 / 门槛日志链接；结束时打印报告路径（票号非数字退出码 1，没有数据只提示、退出码 0） |
-| `sandpipe usage [<票号>]` | 只读列出 token 用量（不连平台、不写文件，数据只从 `.sandcastle/logs/usage.jsonl` 读，口径与花费上限一致）：每张票一行合计、下面每个有记录的阶段（prep / implement / review / revise / fix / rebase / re-review）一行，再按本地日期每天一行合计；配了 `spendLimit.ticketTokens` / `dayTokens` 时合计行写占对应上限的比例，没配写 `—`；带票号只列这张票的各阶段和各天（票号非数字退出码 1，没有记录只提示、退出码 0） |
+| `sandpipe usage [<票号>]` | 只读列出 token 用量（不连平台、不写文件，数据只从 `.sandcastle/logs/usage.jsonl` 读，口径与花费上限一致）：每张票一行合计、下面每个有记录的阶段（prep / implement / review / revise / fix / rebase / re-review / accept）一行——implement 拆「首次 / 续接」两行（带 `handoff: true` 的记录算续接），各带 warmup 中位数（会话里第一次 Edit / Write / MultiEdit 调用那一刻的上下文，没有写 `-`）——再按本地日期每天一行合计；配了 `spendLimit.ticketTokens` / `dayTokens` 时合计行写占对应上限的比例，没配写 `—`；有任何记录带预估时表格后另起「预估 vs 实际」一段（拆票校准）：每张带预估的票一行（验收标准条数 / Change 行数 / 预估行数对照 implement 会话数（只数非撞限额记录）/ 最大上下文峰值 / 预算收尾次数，会话 > 1 或被预算收尾过标 `← 超预算`），再列超预算最多的前 5 个票型（按验收标准条数 / Change 行数 / 行数桶 ≤200 / ≤400 / ≤800 / >800 / 未知与是否兜底分组，各给票数、超预算票数与占比）；带票号只列这张票的各阶段和各天，新段落只有它的行、不出票型汇总（票号非数字退出码 1，没有记录只提示、退出码 0） |
 | `sandpipe limits [clear [<档案>]]` | 查看 / 清除用量限额记录（`.sandcastle/logs/limits.json`，只读 / 改这一个文件，不连平台）：无参列出每个档案的恢复时间和记录时间（旧版本写的纯数字记录也认），每行带清除命令；`clear <档案>` 清一条、`clear` 清全部——正在等限额的控制进程每轮（≤60 秒）重读这个文件，清掉后一分钟内续跑、不用重启 |
 | `sandpipe cancel <交付 ID>` | 停一个在跑交付的当前尝试，证据全保留（分支、产物、日志、交付状态；worktree 有未提交改动才留）；幂等——已取消 / 已结束的交付、重复 cancel 只提示（退出码 0），没有控制进程在跑时也只说明（退出码 0）；交付不存在退出码 1 |
 | `sandpipe retry <交付 ID>` | 同一交付再开一次新尝试，旧尝试的记录保留（历史文件不覆盖，`runs` 两次都能看到）：写一个 retry 请求文件，由控制进程（正在跑的，或下一次 run）消费后从头重跑——不写平台、不改标签；正在跑的先 cancel（退出码 1），已结束 / 不是当前交付的退出码 1，重复请求只提示（退出码 0） |
@@ -145,6 +145,7 @@ ECS Fargate 沙箱下 `pids` 限额不支持，内存 / CPU 由任务的 Fargate
 | `sandpipe gc [--dry-run]` | 清理本工具拥有的过期本地资源（不连平台）：本仓库的 sandcastle 容器（无有效运行租约全收、有有效租约只收已退出的）和服务容器（已过 `sandpipe.expires` 全收，别的属主的只在本仓库无有效租约时收），加上超过 14 天的产物、第一层日志、交付历史和请求文件——当前交付的文件、别的仓库的容器和名字不匹配的一律不动；`--dry-run` 只列候选（类别 / 目标 / 原因），不删任何东西 |
 | `sandpipe baseline` | 对 `origin/main` 跑一次完整门槛，只报告 |
 | `sandpipe promote <分支>` | 为集成分支对 `baseBranch` 开 PR（只开不合并，交给人审核）：正文列出分支上合入的票和相对 `baseBranch` 的提交数；同一分支已有 open PR 时只更新正文 |
+| `sandpipe todo [--scope …]` | 只读列出等人处理的待办清单——stuck、pr-open（带 PR 链接）、needs-triage、main-broken 的票：每项带链接、要做的动作和等了多久，超过 24 小时的排前标出；套用范围（main-broken 这类仓库级票不受限），没设范围就显示全部；等待起点取 `.sandcastle/logs/events.jsonl` 里对应通知事件的时间，没有退回票的更新时间 |
 | `sandpipe update` | 把 `.claude/` 下本工具的文件刷成当前版本，和模板不同的按 onboard 的规则询问；装过全局 skill 的话一起刷新 |
 | `sandpipe skill` | 把 `/prep-ticket` 装到 `~/.claude/skills/`，没接入 sandcastle 的仓库也能用（同名时它盖过项目里的那份，`update` 会顺带刷新） |
 | `sandpipe upgrade` | 安装最新版本 |
