@@ -116,11 +116,11 @@ Drafts and PRs labelled `sandcastle:no-accept` are skipped. The fields are in th
 
 `sandpipe ui` opens a local console (bound to 127.0.0.1) for watching and steering the pipeline. Screenshots below use the built-in demo data.
 
-**Overview**: a "needs you" inbox sorted by severity and wait time, with one next-step button per row, plus what's running, the queue, usage and limits.
+**Overview**: a "needs you" inbox sorted by severity and wait time, with one next-step button per row, plus what's running, the queue, usage and limits; when the queue snapshot is stale, rows that have already ended or may be closed are flagged.
 
 ![Overview](https://raw.githubusercontent.com/kobe4cn/sandcastle/main/docs/images/console/overview.en.png)
 
-**Issue detail**: every attempt of every stage on one timeline (failures hatched in red), with logs and the admin actions.
+**Issue detail**: every attempt of every stage on one timeline (failures hatched in red, interrupted segments marked as interrupted), with logs and the admin actions.
 
 ![Issue detail](https://raw.githubusercontent.com/kobe4cn/sandcastle/main/docs/images/console/issue.en.png)
 
@@ -128,7 +128,7 @@ Drafts and PRs labelled `sandcastle:no-accept` are skipped. The fields are in th
 
 ![Dependencies](https://raw.githubusercontent.com/kobe4cn/sandcastle/main/docs/images/console/deps.en.png)
 
-**Trends**: merged PRs, median cycle time, first-pass rate and human interventions over 7 / 30 / 90 days (the arrow follows the change, the color says better or worse), daily lines of merged PRs and anomalies, plus failure causes by week.
+**Trends**: merged PRs, median cycle time, first-pass rate and issues needing a human over 7 / 30 / 90 days (the arrow follows the change, the color says better or worse), daily lines of merged PRs and anomalies, plus failure causes by week; PRs waiting for a human review or, by policy, for a human merge count neither as failures nor as needing a human.
 
 ![Trends](https://raw.githubusercontent.com/kobe4cn/sandcastle/main/docs/images/console/trends.en.png)
 
@@ -170,7 +170,7 @@ How several people share the work and who merges into `main` is laid out in the 
 | `sandpipe onboard [--no-agent] [--model <name>] [--lang zh\|en] [--verbose]` | Onboard a new project; existing files under `.sandcastle/` are not overwritten, and for this tool's files under `.claude/` that differ from the template it shows the diff and asks to keep, overwrite or save as `.new` (non-interactive: saves `.new`); the output is a short summary per stage (detect / files / agent / checks) plus a language line, the agent's notes are saved to `.sandcastle/logs/onboard.md`, `--verbose` prints the full details plus the agent's stderr and notes |
 | `sandpipe onboard --questions-only [--model <name>] [--lang zh\|en] [--verbose]` | Only write the open questions list `.sandcastle/OPEN-QUESTIONS.md`, for projects onboarded before it existed; touches no other file; the agent's stderr and notes print only under `--verbose` |
 | `sandpipe doctor [--fix]` | Pre-run checks; exit code 1 when anything shows ✗ |
-| `sandpipe status [--json]` | Read-only local summary (no forge, writes nothing): the control-process lease (whether one holds, pid, host — this or another machine — last heartbeat), each ticket's current delivery / attempt / phase / result, and a global view (running tickets, the queue as of the control process's metrics snapshot — "unknown" when no snapshot exists — the last 24 hours' merges / stuck / per-class failures / average delivery duration, today's tokens, and the forge API quota — core / graphql / search remaining with the earliest reset, from the snapshot; when any is under 10% the run prints one ⚠ and slows idle polling until it recovers); `--json` prints one JSON object instead (the metrics fields plus `lease` / `otherHost` / `snapshotAt`; missing values are null, the keys always present) |
+| `sandpipe status [--json]` | Read-only local summary (no forge, writes nothing): the control-process lease (whether one holds, pid, host — this or another machine — last heartbeat), each ticket's current delivery / attempt / phase / result, and a global view (running tickets, stale deliveries left by a restarted controller on their own line — an old owner under a lease that has moved on counts neither as running nor as queued — the queue as of the control process's metrics snapshot — "unknown" when no snapshot exists — the last 24 hours' merges / stuck / per-class failures / average delivery duration, today's tokens, and the forge API quota — core / graphql / search remaining with the earliest reset, from the snapshot; when any is under 10% the run prints one ⚠ and slows idle polling until it recovers); `--json` prints one JSON object instead (the metrics fields plus `lease` / `otherHost` / `snapshotAt`; missing values are null, `stale` an empty array when there are none, the keys always present) |
 | `sandpipe runs` | Read-only list of deliveries and their attempts over time (finished ones included), one line each with the last failure event's class |
 | `sandpipe inspect <delivery id>` | Read-only view of one delivery: its attempts (with the environment fingerprint), its failure events, the artifact-manifest checks, the log location and which of cancel / retry / resume can run next (with `artifacts.s3` configured, artifacts missing locally are backfilled from the S3 mirror first — an unreadable project config skips the backfill); exit code 1 when the id has no local record |
 | `sandpipe preview <issue> [--ttl <minutes>] [--close]` | Open the app in the ticket's live sandbox: reachable only on a random port of this machine's 127.0.0.1, behind a one-time token in the link (shown once), expiring on its own and closed together with the sandbox; `--close` revokes it early. Needs `preview`; the access log is in `podman logs` |
