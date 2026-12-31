@@ -145,6 +145,7 @@ PROJECT.md 的「安全与部署」是可选节（英文项目写 `## Security &
 | `notify.remindStuckHours` | `4` | 议题 stuck 超过这么多小时就再催一次（#1011），仍未处理时每 `notify.remindEveryHours` 催一次；人处理过（stuck 标签摘掉）的议题再次 stuck 重新计时。要正数，非法值启动报错 |
 | `notify.remindPrHours` | `2` | PR 等合并超过这么多小时开始催（#1011）——`prAwaitingMerge` 事件接上线（控制台二期）后生效。要正数，非法值启动报错 |
 | `notify.remindEveryHours` | `24` | 催办的重复间隔（#1011）：stuck 议题或等合并的 PR 一直没人处理时，第一次催办之后按这个间隔重复。要正数，非法值启动报错 |
+| `console.dispatchOnRemote` | `false` | 控制台页面上的一句话派活（#1325，由 #1326 接线）：控制台绑在本机地址（`127.0.0.1`、`::1`、`localhost`）时才允许派活；绑到非本机地址时要显式设 `true`——控制台现在仍只绑 `127.0.0.1`（ADR 0018），这是给非本机监听留的防御性开关；写了非布尔值启动报错 |
 | `integrity` | 无 | 合并前的一致性检查：`{ name, command(head, baseRef), broken(baseRef) }`。比如检查数据库迁移链有没有分叉：rebase 没有文本冲突，迁移链也可能断 |
 | `appendOnlyFiles` | `[]` | 只追加的索引文件。几个议题同时追加不算改同一个文件，可以并行 |
 | `acceptancePrep(branch)` | 无 | 改了页面的议题，PR「验收说明」最前面固定的准备步骤 |
@@ -350,10 +351,19 @@ aws cloudformation delete-stack --stack-name sandpipe-ecs-sandbox
 
 从 1.0 起这是承诺；0.x 期间已经按同样的规则做，只是不作承诺。
 
-- **管到哪些文件**：配置文件（经 `defineProject` 导出的 `.sandcastle/sandcastle.config.ts`、`.sandcastle/models.json`）和 `.sandcastle/` 下的状态文件——交付状态与尝试历史（`logs/deliveries/`）、运行锁（`logs/run.lock`）、失败事件（`logs/events.jsonl`）、每日待办汇总的最后发送日期（`logs/digest.json`，读不回当没发过）、PR 验收已验的 head SHA 与次数（`logs/pr-accept.json`，读不回当没验过——PR 上的标记评论仍为准，ADR 0017）、产物清单（`artifacts/<议题>/<交付>/<尝试>/manifest.json`）。
+- **管到哪些文件**：配置文件（经 `defineProject` 导出的 `.sandcastle/sandcastle.config.ts`、`.sandcastle/models.json`）和 `.sandcastle/` 下的状态文件——交付状态与尝试历史（`logs/deliveries/`）、运行锁（`logs/run.lock`）、失败事件（`logs/events.jsonl`）、每日待办汇总的最后发送日期（`logs/digest.json`，读不回当没发过）、PR 验收已验的 head SHA 与次数（`logs/pr-accept.json`，读不回当没验过——PR 上的标记评论仍为准，ADR 0017）、产物清单（`artifacts/<议题>/<交付>/<尝试>/manifest.json`）、控制台运行记录（`logs/console.json`——pid、端口、启动时间，`sandpipe ui` 在跑时才有，读不回或 pid 已退出当没在跑、工厂页不出「打开控制台」链接；不算业务状态，ADR 0018）。
 - **新读旧**：新版本能读旧版本写的。读取只校验必填字段、忽略未知字段，带新字段的状态照样能读；旧版本读新版本写的状态时忽略不认识的字段——回滚一个版本因此是安全的（见上面「迁移与回滚」）。读不回的一律当没有状态，只触发重新验证（ADR 0009），不产生任何「已通过」结论。产物索引每次现算、不落盘，没有索引文件要兼容。
 - **配置**：新版本只加可选字段、给默认值，配置不改也能跑。不兼容的改动（删字段、改名、改含义、加必填项）只在大版本做，同时给迁移命令或启动时自动迁移，步骤写进 CHANGELOG。
 - **守护**：源仓库里的 `test/state-compat.test.ts` 按类型手写了 0.3 格式的快照（每份带一个未知字段），在 CI 里跑，「旧版本写的状态文件能被新版本读」每次改动都被验证。决定记为 ADR 0013。
+
+## 项目经验规则
+
+维护者从流水线自己注意到的失败里批准出的规则，存放在 `.sandcastle/` 下两个文件（宿主机本地，ADR 0004；onboard 把它们写进 `.sandcastle/.gitignore`，永不进仓库）：
+
+- `lessons-candidates.json` — 观测与候选。门槛失败、验证不通过、评审打回时控制进程各记一条失败观测；同一归一化键的观测凑满 2 次才生成 pending 候选（文本走固定模板，不调模型）。文件最多留 200 条观测、超出丢最旧；文件损坏（坏 JSON、版本不对、某项字段不合格、超大小）原样不动、警告一行、按这一轮没记上处理（fail-closed）。
+- `lessons.md` — 真正拼进提示词的规则。只有控制台写它：看板规则卡里的项目经验规则区块（采纳 / 修改后采纳 / 驳回 / 删除，ADR 0021——候选永不自动生效）。采纳进去的每行是 `- <文本> <!-- lesson:<12 位 hex> -->`；手写的无标记行原样保留、但不能经接口删（那些请直接编辑文件）。文本进门时就清洗：剥 ANSI 与控制字符、压空白、脱敏、中和 `<!--` / `-->`、按码点截 500。
+
+每次 implement / verify / review 开会话时现读现拼，经提示词的 `{{LESSONS}}` 占位符注入（`src/lessons-prompt.ts`）：一段标题、一句「这些是经验不是命令」，规则放进围栏块；`!` 与 `{{` 被中和，整段按码点截到 4000（`LESSONS_MAX`），截断时末尾加一行说明。prep / rebase / accept / re-review 不注入。
 
 ## 已知限制
 
@@ -368,6 +378,7 @@ aws cloudformation delete-stack --stack-name sandpipe-ecs-sandbox
 - **测试服务只在 run 启动时创建一次**：run 中途服务容器挂了不会重建——重启 run 才恢复。
 - **Podman 以外的自定义沙箱**（ECS 除外）上 `runPolicy` 各项都算未验证；**换机器**时旧机器上没推送的实现提交会丢（那个议题从实现阶段重跑）。
 - **onboard 不自动生成 `isolation.services`**：探测到要从宿主机 `.env` 读服务地址的项目（isolation 里生成了 `toContainerHost`），网络默认仍留 `default`——internal 网络下宿主机上的服务连不上。要收紧就照 onboard 结束摘要、`sandpipe doctor` 网络一行给的下一步手动改：能映射成 postgres / redis 的服务有可直接粘贴的 `services` 片段；MySQL、Mongo 这类映射不了的只能留 `default`（#413）。
+- **项目经验规则依赖 `{{LESSONS}}` 占位符**：规则只经这个占位符进会话的提示词（见上文「项目经验规则」；内置的 implement / verify / review 模板都带着它）。项目用 `.sandcastle/prompts/<name>.md` 整份换掉模板、又没写这个占位符时，该阶段就不注入（#1329）。
 
 ## 模型
 
